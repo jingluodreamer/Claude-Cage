@@ -205,7 +205,20 @@ func getStorageLocation(profile string) (StorageLocation, error) {
 				loc.Missing = true
 				return loc, fmt.Errorf("%w：%s。如果它位于外接磁盘，请连接磁盘后重新打开设置；否则请选择新的存储位置，Cage 会在那里重新创建环境，原环境数据无法恢复。", ErrStorageMissing, r.Directory)
 			}
-			return loc, fmt.Errorf("环境存储不可用，请重新连接原磁盘：%s", r.Directory)
+			var detail string
+			switch {
+			case te != nil:
+				detail = "无法访问原磁盘上的环境数据目录"
+			case err != nil:
+				detail = "无法解析配置目录中的存储链接"
+			case me != nil:
+				detail = "无法读取原磁盘上的存储标识"
+			case string(marker) != r.ID:
+				detail = "磁盘上的存储标识与已保存配置不符"
+			default:
+				detail = "存储链接指向了不同的数据目录"
+			}
+			return loc, fmt.Errorf("环境存储不可用：%s。请重新连接原磁盘并重新打开设置：%s", detail, r.Directory)
 		}
 		if err = localStorageVolume(target); err != nil {
 			return loc, err
@@ -750,6 +763,20 @@ func recoverStorageWithRuntime(ctx context.Context, profile string, runtime Stor
 	return os.Remove(journal)
 }
 
+// ConfirmStorageStopped checks the VM owner records before replacing disks,
+// including the base VM and interrupted template builds.
+func ConfirmStorageStopped(profile string) error {
+	lock, err := openStorageLock(profile, true)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if _, err := getStorageLocation(profile); err != nil {
+		return err
+	}
+	return stoppedStorage(storageAnchor(profile))
+}
+
 // ResetBrokenStorageForRebuild detaches a broken custom storage configuration
 // (dangling state link/junction or stuck storage metadata/journal) after
 // explicit user confirmation to rebuild locally. Surviving external directories
@@ -778,7 +805,8 @@ func ResetBrokenStorageForRebuild(profile string) error {
 	if anchorErr == nil {
 		if _, linkErr := os.Readlink(anchor); linkErr == nil || anchorInfo.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
 			anchorIsLink = true
-		} else if anchorInfo.IsDir() {
+		}
+		if anchorIsLink || anchorInfo.IsDir() {
 			if err := stoppedStorage(anchor); err != nil {
 				return err
 			}

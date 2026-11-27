@@ -97,14 +97,17 @@ func limaInstanceReady(dir string) bool {
 	return false
 }
 func (s *Server) sshCommand(ctx context.Context, args ...string) *exec.Cmd {
-	return s.sshCommandOptions(ctx, false, args...)
+	return s.sshCommandOptions(ctx, false, "QUIET", args...)
 }
 func (s *Server) sshCommandWithForwarding(ctx context.Context, args ...string) *exec.Cmd {
-	return s.sshCommandOptions(ctx, true, args...)
+	return s.sshCommandOptions(ctx, true, "QUIET", args...)
 }
-func (s *Server) sshCommandOptions(ctx context.Context, maintenance bool, args ...string) *exec.Cmd {
+func (s *Server) sshDiagnosticCommand(ctx context.Context, args ...string) *exec.Cmd {
+	return s.sshCommandOptions(ctx, false, "ERROR", args...)
+}
+func (s *Server) sshCommandOptions(ctx context.Context, maintenance bool, logLevel string, args ...string) *exec.Cmd {
 	cfg := filepath.Join(s.instanceDir(), "ssh.config")
-	base := []string{"-q", "-e", "none", "-F", cfg, "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "PermitLocalCommand=no", "-o", "PasswordAuthentication=no", "-o", "KbdInteractiveAuthentication=no", "-o", "ProxyCommand=none", "-o", "ProxyJump=none", "-o", "ConnectTimeout=3", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2", "-o", "ForwardAgent=no", "-o", "IdentityAgent=none", "-o", "ForwardX11=no", "-o", "ClearAllForwardings=yes", "-o", "ControlPath=none"}
+	base := []string{"-o", "LogLevel=" + logLevel, "-e", "none", "-F", cfg, "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "PermitLocalCommand=no", "-o", "PasswordAuthentication=no", "-o", "KbdInteractiveAuthentication=no", "-o", "ProxyCommand=none", "-o", "ProxyJump=none", "-o", "ConnectTimeout=3", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2", "-o", "ForwardAgent=no", "-o", "IdentityAgent=none", "-o", "ForwardX11=no", "-o", "ClearAllForwardings=yes", "-o", "ControlPath=none"}
 	if maintenance {
 		for index, value := range base {
 			if value == "ClearAllForwardings=yes" {
@@ -135,7 +138,11 @@ func (s *Server) guestControlOutput(ctx context.Context, script, diagnosticSourc
 	// SSH enters the user's default shell. Run control scripts in Bash so
 	// zsh initialization cannot change their redirection or error behavior.
 	command := "exec /bin/bash --noprofile --norc -c " + shellescape.Quote(script)
-	cmd := s.sshCommand(ctx, "-T", s.sshTarget(), "--", command)
+	ssh := s.sshCommand
+	if captureStderr {
+		ssh = s.sshDiagnosticCommand
+	}
+	cmd := ssh(ctx, "-T", s.sshTarget(), "--", command)
 	var stderr fileControlStderr
 	if captureStderr {
 		cmd.Stderr = &stderr
@@ -158,6 +165,9 @@ func (s *Server) guestControlOutput(ctx context.Context, script, diagnosticSourc
 	if readErr != nil || len(data) > 64<<10 {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
+		if readErr != nil {
+			return nil, string(stderr.data), fmt.Errorf("read guest control response: %w", readErr)
+		}
 		return nil, string(stderr.data), errors.New("guest control response exceeded its limit")
 	}
 	if err = cmd.Wait(); err != nil {
@@ -165,6 +175,22 @@ func (s *Server) guestControlOutput(ctx context.Context, script, diagnosticSourc
 	}
 	return data, string(stderr.data), nil
 }
+
+// stdout can contain browser credentials. Only the bounded stderr and the
+// command status belong in the task stream or its wrapped diagnostic cause.
+func (s *Server) guestCommandCause(ctx context.Context, stage string, err error, stderr string) error {
+	if ctx.Err() != nil {
+		err = errors.Join(ctx.Err(), err)
+	}
+	if len(stderr) >= fileControlStderrLimit {
+		// A truncated token or key marker may be unrecognizable to the redactor.
+		stderr = stderr[:strings.LastIndexAny(stderr, "\r\n")+1] + "[stderr truncated]"
+	}
+	detail := fmt.Sprintf("stage=%s error=%s stderr=%q", stage, diagnostics.Redact(err.Error()), diagnostics.Redact(strings.TrimSpace(stderr)))
+	_, _ = fmt.Fprintln(s.jobs.execution(), detail)
+	return usererror.WithCause(detail, err)
+}
+
 func (s *Server) attach() error {
 	if err := s.requireStorageReady(); err != nil {
 		return err
@@ -206,9 +232,9 @@ func (s *Server) attach() error {
 	s.mu.Lock()
 	reuseLogin := s.preferences.ReuseClaudeLogin
 	s.mu.Unlock()
-	b, err := s.guest(ctx, linuxLoginPreferences(reuseLogin)+"\n"+guestConnectionSnapshot)
+	b, stderr, err := s.guestControlWithStderr(ctx, linuxLoginPreferences(reuseLogin)+"\n"+guestConnectionSnapshot)
 	if err != nil {
-		return errors.New("环境尚未准备好")
+		return usererror.WithCause("环境尚未准备好", s.guestCommandCause(ctx, "guest-connection-snapshot", err, stderr))
 	}
 	credentials, manifest, err := parseGuestConnection(b)
 	s.mu.Lock()
@@ -225,6 +251,9 @@ func (s *Server) attach() error {
 			_ = s.closeProxyGate("环境组件清单缺失或上次更新中断，外网保持关闭")
 		} else if errors.Is(err, errGuestUpdateRequired) {
 			_ = s.closeProxyGate("环境组件需要更新，外网保持关闭")
+		}
+		if strings.TrimSpace(stderr) != "" {
+			return usererror.WithCause(err.Error(), s.guestCommandCause(ctx, "parse-guest-connection", err, stderr))
 		}
 		return err
 	}
@@ -576,7 +605,7 @@ func (s *Server) startEnvironmentDisk(syncTimezone, rebuild bool) error {
 		}
 		time.Sleep(time.Second)
 	}
-	return errors.New("环境已启动，但浏览器连接尚未就绪。请重试连接或查看操作详情。")
+	return usererror.WithCause("环境已启动，但浏览器连接尚未就绪。请重试连接或查看操作详情。", err)
 }
 func (s *Server) stopEnvironment() (returned error) {
 	s.desktopStatus.invalidate()

@@ -42,67 +42,47 @@ func StopGracefully(ctx context.Context, inst *limatype.Instance, isRestart bool
 		}
 	}
 
-	logrus.Info("Waiting for the host agent and the driver processes to shut down")
-	err := waitForHostAgentTermination(ctx, inst, begin)
-	if err != nil {
-		return err
-	}
-
-	logrus.Info("Waiting for the instance to shut down")
-	return waitForInstanceShutdown(ctx, inst)
-}
-
-func waitForHostAgentTermination(ctx context.Context, inst *limatype.Instance, begin time.Time) error {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute+10*time.Second)
-	defer cancel()
-
-	var receivedExitingEvent bool
-	onEvent := func(ev hostagentevents.Event) bool {
-		if len(ev.Status.Errors) > 0 {
-			logrus.Errorf("%+v", ev.Status.Errors)
+	// The hostagent can lose its event log during shutdown. Keep forwarding
+	// diagnostics, but only the instance inspection can confirm a clean stop.
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		err := hostagentevents.Watch(ctx, filepath.Join(inst.Dir, filenames.HostAgentStdoutLog),
+			filepath.Join(inst.Dir, filenames.HostAgentStderrLog), begin, true, func(ev hostagentevents.Event) bool {
+				if len(ev.Status.Errors) > 0 {
+					logrus.Errorf("%+v", ev.Status.Errors)
+				}
+				return ev.Status.Exiting
+			})
+		if err != nil {
+			logrus.WithError(err).Debug("Stopped following hostagent logs")
 		}
-		if ev.Status.Exiting {
-			receivedExitingEvent = true
-			return true
-		}
-		return false
-	}
-
-	haStdoutPath := filepath.Join(inst.Dir, filenames.HostAgentStdoutLog)
-	haStderrPath := filepath.Join(inst.Dir, filenames.HostAgentStderrLog)
-
-	if err := hostagentevents.Watch(ctx, haStdoutPath, haStderrPath, begin, true, onEvent); err != nil {
-		return err
-	}
-
-	if !receivedExitingEvent {
-		return errors.New("did not receive an event with the `exiting` status")
-	}
-
-	return nil
+	}()
+	defer func() {
+		cancel()
+		<-watchDone
+	}()
+	return waitForInstanceShutdown(ctx, inst.Name, store.Inspect, 500*time.Millisecond)
 }
 
-func waitForInstanceShutdown(ctx context.Context, inst *limatype.Instance) error {
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
-	defer cancel()
-
-	ticker := time.NewTicker(500 * time.Millisecond)
+func waitForInstanceShutdown(ctx context.Context, name string, inspect func(context.Context, string) (*limatype.Instance, error), interval time.Duration) error {
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
-
 	for {
+		inst, err := inspect(ctx, name)
+		if err != nil {
+			return fmt.Errorf("failed to confirm shutdown of %q: %w", name, err)
+		}
+		if inst.Status == limatype.StatusStopped && inst.HostAgentPID == 0 && inst.DriverPID == 0 {
+			logrus.Infof("The instance %s has shut down", name)
+			return nil
+		}
 		select {
 		case <-ticker.C:
-			updatedInst, err := store.Inspect(ctx, inst.Name)
-			if err != nil {
-				return fmt.Errorf("failed to inspect instance status: %w", err)
-			}
-
-			if updatedInst.Status == limatype.StatusStopped {
-				logrus.Infof("The instance %s has shut down", updatedInst.Name)
-				return nil
-			}
 		case <-ctx.Done():
-			return errors.New("timed out waiting for instance to shut down after 3 minutes")
+			return fmt.Errorf("shutdown of %q unconfirmed (status=%s, hostagent PID=%d, driver PID=%d): %w",
+				name, inst.Status, inst.HostAgentPID, inst.DriverPID, errors.Join(ctx.Err(), errors.Join(inst.Errors...)))
 		}
 	}
 }

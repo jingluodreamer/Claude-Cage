@@ -34,12 +34,14 @@ case "$state" in
 esac
 `
 
+const fileControlStderrLimit = 4096
+
 // Drain stderr even beyond the retained prefix; a noisy child must not block.
 type fileControlStderr struct{ data []byte }
 
 func (b *fileControlStderr) Write(p []byte) (int, error) {
 	n := len(p)
-	if remaining := 4096 - len(b.data); remaining > 0 {
+	if remaining := fileControlStderrLimit - len(b.data); remaining > 0 {
 		b.data = append(b.data, p[:min(len(p), remaining)]...)
 	}
 	return n, nil

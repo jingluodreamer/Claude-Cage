@@ -683,3 +683,68 @@ func TestLimaEditFlushesTheInstanceDirectory(t *testing.T) {
 		t.Fatalf("synced %q, instance %q", synced, p.Dir)
 	}
 }
+
+func TestLimaStopAndDeletePreserveInstanceAfterInspectionError(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("LIMA_HOME", home)
+	dir := filepath.Join(home, "fixture")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	config := filepath.Join(dir, "lima.yaml")
+	if err := os.WriteFile(config, []byte("images: ["), 0600); err != nil {
+		t.Fatal(err)
+	}
+	l := &Lima{}
+	for _, run := range []func(context.Context, string) error{l.Stop, l.Delete} {
+		err := run(context.Background(), "fixture")
+		for _, want := range []string{"status=Unknown", "YAML", "hostagent PID=0", "driver PID=0", "重试停止"} {
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("missing %q: %v", want, err)
+			}
+		}
+		if _, err := os.Stat(config); err != nil {
+			t.Fatal("unconfirmed instance was removed", err)
+		}
+	}
+}
+
+func TestLimaStopReportsUnconfirmedHostagent(t *testing.T) {
+	cause := errors.New("hostagent socket closed")
+	inst := &limatype.Instance{Status: limatype.StatusBroken, HostAgentPID: 12, DriverPID: 13, Errors: []error{cause}}
+	err := requestLimaStop(context.Background(), inst)
+	if !errors.Is(err, cause) {
+		t.Fatalf("lost inspect cause: %v", err)
+	}
+	for _, want := range []string{"status=Broken", "hostagent PID=12", "driver PID=13", cause.Error()} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("missing %q: %v", want, err)
+		}
+	}
+	inst.Status = limatype.StatusStopped
+	if limaStopped(inst) || fromLima(inst).Status == Stopped {
+		t.Fatal("reported shutdown while recorded processes remain")
+	}
+	inst.HostAgentPID, inst.DriverPID = 0, 0
+	inst.Config = &limatype.LimaYAML{}
+	if !limaStopped(inst) || fromLima(inst).Status != Stopped {
+		t.Fatal("failed to recognize a confirmed shutdown")
+	}
+}
+
+func TestLimaDeleteChecksExternalDriverBeforeCleanup(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "fixture.drv.pid")
+	if err := os.WriteFile(path, []byte(strconv.Itoa(os.Getpid())), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkExternalDriverPIDs(dir); err == nil || !strings.Contains(err.Error(), "外部驱动进程归属") {
+		t.Fatalf("live external driver: %v", err)
+	}
+	if err := os.WriteFile(path, []byte("2147483647"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkExternalDriverPIDs(dir); err != nil {
+		t.Fatalf("stale driver record blocked cleanup: %v", err)
+	}
+}

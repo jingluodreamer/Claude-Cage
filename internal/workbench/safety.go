@@ -885,6 +885,7 @@ func (s *Server) runSafetyCheck() (returned error) {
 	s.setMessage("正在演练代理失败；现有代理进程保持运行…")
 	faultStart, err := client.SetFault(ctx, true)
 	if err != nil {
+		set("fail_closed", cage.CheckUnknown, "未能启用检测通道的故障注入", "检查环境网络控制通道后重试。外网保持关闭")
 		return err
 	}
 	fault, faultErr := s.guestObservation(ctx, map[string]any{"stage": "network"})
@@ -892,12 +893,13 @@ func (s *Server) runSafetyCheck() (returned error) {
 	faultEnd, err := client.Status(ctx)
 	_ = diagnostics.New(s.profile).Record("info", "safety-probe", fmt.Sprintf("stage=fault terminal_error=%v browser_error=%v status_error=%v terminal=%+v browser=%+v counters_before=%+v counters_after=%+v", faultErr, faultBrowserErr, err, fault, faultBrowser, faultStart.Counters, faultEnd.Counters))
 	if err != nil {
+		set("fail_closed", cage.CheckUnknown, "未能读取故障注入后的网络拒绝计数", "检查环境网络控制通道后重试。外网保持关闭")
 		return err
 	}
-	if faultErr == nil && faultBrowserErr == nil && fault.Egress.Status == 503 && fault.DNS.Status == 503 && faultBrowser.Network.Status == 503 && faultEnd.Counters.FaultTCP >= faultStart.Counters.FaultTCP+2 && faultEnd.Counters.FaultDNS > faultStart.Counters.FaultDNS {
-		set("fail_closed", cage.CheckPassed, "在检测专用连接中注入代理不可用：终端、浏览器和 DNS 均失败，未改为直连；未停止用户的代理进程", "")
+	if detail := missingFaultEvidence(fault, faultErr, faultBrowser, faultBrowserErr, faultStart.Counters, faultEnd.Counters); detail != "" {
+		set("fail_closed", cage.CheckUnknown, detail, "修复检测通道或浏览器组件后重试。外网保持关闭")
 	} else {
-		set("fail_closed", cage.CheckUnknown, "故障演练缺少终端、浏览器或 DNS 的失败记录", "修复检测通道或浏览器组件后重试；未知不等于已验证安全")
+		set("fail_closed", cage.CheckPassed, "在检测专用连接中注入代理不可用：终端、浏览器和 DNS 均失败，未改为直连；未停止用户的代理进程", "")
 	}
 	if _, err = client.SetFault(ctx, false); err != nil {
 		return err

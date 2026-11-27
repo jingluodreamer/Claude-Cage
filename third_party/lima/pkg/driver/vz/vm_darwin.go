@@ -16,7 +16,6 @@ import (
 	"runtime"
 	"slices"
 	"strconv"
-	"sync"
 	"syscall"
 
 	"github.com/Code-Hex/vz/v3"
@@ -48,8 +47,16 @@ const diskImageCachingMode = vz.DiskImageCachingModeCached
 
 type virtualMachineWrapper struct {
 	*vz.VirtualMachine
-	mu      sync.Mutex
-	stopped bool
+	stopped chan struct{}
+}
+
+func (vm *virtualMachineWrapper) hasStopped() bool {
+	select {
+	case <-vm.stopped:
+		return true
+	default:
+		return false
+	}
 }
 
 // Hold all *os.File created via socketpair() so that they won't get garbage collected. f.FD() gets invalid if f gets garbage collected.
@@ -71,9 +78,17 @@ func startVM(ctx context.Context, inst *limatype.Instance, sshLocalPort int, onV
 		return nil, nil, nil, err
 	}
 
-	wrapper := &virtualMachineWrapper{VirtualMachine: machine, stopped: false}
+	wrapper := &virtualMachineWrapper{VirtualMachine: machine, stopped: make(chan struct{})}
 	notifySSHLocalPortAccessible := make(chan any)
-	sendErrCh := make(chan error)
+	sendErrCh := make(chan error, 1)
+	// The hostagent may already be inside Stop and no longer receiving
+	// driver errors. Keep processing VZ state changes in that case.
+	notifyDriver := func(err error) {
+		select {
+		case sendErrCh <- err:
+		default:
+		}
+	}
 
 	go func() {
 		// Handle errors via errCh and handle stop vm during context close
@@ -82,25 +97,31 @@ func startVM(ctx context.Context, inst *limatype.Instance, sshLocalPort int, onV
 				vmNetworkFiles[i].Close()
 			}
 		}()
+		ctxDone := ctx.Done()
 		for {
 			select {
-			case <-ctx.Done():
+			case <-ctxDone:
+				ctxDone = nil
 				logrus.Info("Context closed, stopping vm")
-				if machine.CanStop() {
-					_, err := machine.RequestStop()
-					logrus.Errorf("Error while stopping the VM %#q", err)
+				if machine.CanRequestStop() {
+					if _, err := machine.RequestStop(); err != nil {
+						logrus.WithError(err).Warn("Failed to request guest shutdown")
+					}
 				}
 			case newState := <-machine.StateChangedNotify():
 				switch newState {
 				case vz.VirtualMachineStateRunning:
 					pidFile := filepath.Join(inst.Dir, filenames.PIDFile(*inst.Config.VMType))
 					if _, err := os.Stat(pidFile); !errors.Is(err, os.ErrNotExist) {
-						logrus.Errorf("pidfile %#q already exists", pidFile)
-						sendErrCh <- err
+						if err == nil {
+							err = fmt.Errorf("pidfile %#q already exists", pidFile)
+						}
+						logrus.Error(err)
+						notifyDriver(err)
 					}
 					if err := store.WritePIDFile(pidFile, os.Getpid()); err != nil {
 						logrus.Errorf("error writing to pid fil %#q", pidFile)
-						sendErrCh <- err
+						notifyDriver(err)
 					}
 					logrus.Info("[VZ] - vm state change: running")
 
@@ -153,19 +174,18 @@ func startVM(ctx context.Context, inst *limatype.Instance, sshLocalPort int, onV
 						}
 						err := usernetClient.ConfigureDriver(ctx, inst, usernetSSHLocalPort)
 						if err != nil {
-							sendErrCh <- err
+							notifyDriver(err)
 						}
 					}()
 				case vz.VirtualMachineStateStopped:
 					logrus.Info("[VZ] - vm state change: stopped")
-					wrapper.mu.Lock()
-					wrapper.stopped = true
-					wrapper.mu.Unlock()
+					close(wrapper.stopped)
 					_ = usernetClient.UnExposeSSH(inst.SSHLocalPort)
 					if stopUsernet != nil {
 						stopUsernet()
 					}
-					sendErrCh <- errors.New("vz driver state stopped")
+					notifyDriver(errors.New("vz driver state stopped"))
+					return
 				default:
 					logrus.Debugf("[VZ] - vm state change: %#q", newState)
 				}

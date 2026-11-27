@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/url"
@@ -118,7 +119,10 @@ func (s *Server) prepareEnvironment() error {
 		path = cage.DefaultEnvironmentDir(s.profile)
 	}
 	if err := os.MkdirAll(path, 0700); err != nil {
-		return err
+		if info, linkErr := os.Lstat(path); linkErr == nil && info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("环境传输目录的链接无法访问，请检查链接目标是否已挂载并可用：%w", err)
+		}
+		return fmt.Errorf("创建环境传输目录失败，请检查路径是否被文件占用及目录权限：%w", err)
 	}
 	path, err = validateWorkspace(path, s.profile)
 	if err != nil {

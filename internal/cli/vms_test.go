@@ -77,6 +77,18 @@ func (te *testEnv) out() string { return te.stdout.String() + te.stderr.String()
 
 func running(name string) *vm.Instance { return &vm.Instance{Name: name, Status: vm.Running} }
 
+func TestStopAndRemovePreserveUnconfirmedShutdownReason(t *testing.T) {
+	for _, cmd := range []struct{ verb, operation string }{{"stop", "stop"}, {"rm", "delete"}} {
+		t.Run(cmd.verb, func(t *testing.T) {
+			te := newTestEnv(t, vmtest.New(running("fixture")))
+			te.fake.FailOn = map[string]error{cmd.operation: errors.New("hostagent unavailable at /Users/alice/private")}
+			if te.run(cmd.verb, "fixture") != 1 || !strings.Contains(te.out(), "hostagent unavailable") || strings.Contains(te.out(), "/Users/alice") {
+				t.Fatalf("unconfirmed shutdown: %s", te.out())
+			}
+		})
+	}
+}
+
 func TestStopRm(t *testing.T) {
 	te := newTestEnv(t, vmtest.New(running("proj-deadbeef")))
 	if te.run("stop", "proj-deadbeef") != 0 || te.fake.CallLog() != "stop proj-deadbeef" {

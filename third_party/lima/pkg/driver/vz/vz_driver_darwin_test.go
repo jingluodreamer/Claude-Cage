@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
-	"time"
 
 	"gotest.tools/v3/assert"
 
@@ -36,23 +35,6 @@ func TestOffscreenGuestDisplay(t *testing.T) {
 	driver := &LimaVzDriver{Instance: inst}
 	assert.Equal(t, driver.Info(t.Context()).Features.CanRunGUI, false)
 	assert.ErrorContains(t, driver.RunGUI(t.Context()), "RunGUI is not supported")
-}
-
-func TestWaitForStopped(t *testing.T) {
-	t.Run("returns nil after the VM has stopped", func(t *testing.T) {
-		l := &LimaVzDriver{machine: &virtualMachineWrapper{}}
-		go func() {
-			l.machine.mu.Lock()
-			l.machine.stopped = true
-			l.machine.mu.Unlock()
-		}()
-		assert.NilError(t, l.waitForStopped(10*time.Second))
-	})
-
-	t.Run("returns an error when the VM is still running", func(t *testing.T) {
-		l := &LimaVzDriver{machine: &virtualMachineWrapper{}}
-		assert.ErrorContains(t, l.waitForStopped(600*time.Millisecond), "timeout")
-	})
 }
 
 func TestInterruptedMacOSRestorePreservesMediaAndPublishedDisk(t *testing.T) {

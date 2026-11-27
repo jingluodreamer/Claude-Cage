@@ -2,8 +2,10 @@ package workbench
 
 import (
 	"fmt"
+	"net/http"
 	"strings"
 
+	"github.com/sylvinus/agent-vm/internal/cage"
 	"github.com/sylvinus/agent-vm/internal/diagnostics"
 	"github.com/sylvinus/agent-vm/internal/usererror"
 )
@@ -69,4 +71,34 @@ func diagnosticFailureDetail(obs networkObservation) string {
 		}
 		return ""
 	}
+}
+
+func missingFaultEvidence(guest guestObservation, guestErr error, browser browserObservation, browserErr error, before, after cage.GateCounters) string {
+	var missing []string
+	checkStatus := func(channel string, status int) {
+		switch {
+		case status == 0:
+			missing = append(missing, channel+"未返回检测结果")
+		case status != http.StatusServiceUnavailable:
+			missing = append(missing, fmt.Sprintf("%s返回 HTTP %d，预期 503", channel, status))
+		}
+	}
+	if guestErr != nil {
+		missing = append(missing, "终端和 DNS 采样失败："+diagnostics.Redact(usererror.Display("读取客机检测结果", guestErr, "请检查客机连接。").Error()))
+	} else {
+		checkStatus("终端", guest.Egress.Status)
+		checkStatus("DNS", guest.DNS.Status)
+	}
+	if browserErr != nil {
+		missing = append(missing, "浏览器采样失败："+diagnostics.Redact(usererror.Display("读取浏览器检测结果", browserErr, "请检查浏览器连接。").Error()))
+	} else {
+		checkStatus("浏览器", browser.Network.Status)
+	}
+	if after.FaultTCP < before.FaultTCP || after.FaultTCP-before.FaultTCP < 2 {
+		missing = append(missing, fmt.Sprintf("TCP 故障记录从 %d 到 %d，至少需要新增 2 条", before.FaultTCP, after.FaultTCP))
+	}
+	if after.FaultDNS <= before.FaultDNS {
+		missing = append(missing, fmt.Sprintf("DNS 故障记录从 %d 到 %d，至少需要新增 1 条", before.FaultDNS, after.FaultDNS))
+	}
+	return strings.Join(missing, "；")
 }

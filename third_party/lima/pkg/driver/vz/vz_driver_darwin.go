@@ -572,6 +572,8 @@ func (l *LimaVzDriver) requestStopViaSSH(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
 	cmd := exec.CommandContext(ctx, sshExe.Exe,
 		append(sshExe.Args, "-F", l.Instance.SSHConfigFile, l.Instance.Hostname, "--",
 			"sudo", "/sbin/shutdown", "-h", "now")...)
@@ -589,6 +591,10 @@ const gracefulStopTimeout = 30 * time.Second
 func (l *LimaVzDriver) Stop(ctx context.Context) error {
 	logrus.Info("Shutting down VZ")
 
+	if l.machine.hasStopped() {
+		l.removePIDFile()
+		return nil
+	}
 	requested := false
 	if l.machine.CanRequestStop() {
 		// The returned boolean tells whether the request was made, not whether the guest
@@ -614,28 +620,23 @@ func (l *LimaVzDriver) Stop(ctx context.Context) error {
 	// a chance to stop cleanly, and may corrupt the disk.
 	if err := l.waitForStopped(gracefulStopTimeout); err != nil {
 		// Retain the owner record while the VM may still be running.
-		return err
+		return fmt.Errorf("%w (last VZ state %s)", err, l.machine.State())
 	}
 	l.removePIDFile()
 	return nil
 }
 
 func (l *LimaVzDriver) waitForStopped(timeout time.Duration) error {
-	timeoutCh := time.After(timeout)
-	ticker := time.NewTicker(500 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-timeoutCh:
-			return errors.New("vz timeout while waiting for stop status")
-		case <-ticker.C:
-			l.machine.mu.Lock()
-			stopped := l.machine.stopped
-			l.machine.mu.Unlock()
-			if stopped {
-				return nil
-			}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-l.machine.stopped:
+		return nil
+	case <-timer.C:
+		if l.machine.hasStopped() {
+			return nil
 		}
+		return errors.New("vz timeout while waiting for stop status")
 	}
 }
 

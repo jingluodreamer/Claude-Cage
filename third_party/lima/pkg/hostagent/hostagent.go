@@ -559,10 +559,27 @@ func (a *HostAgent) startRoutinesAndWait(ctx context.Context, errCh <-chan error
 		logrus.WithError(closeErr).Warn("an error during shutting down the host agent")
 	}
 	cancelHA()
-	stopErr := a.driver.Stop(ctx)
+	stopErr := a.stopDriver(ctx, errCh)
 	// Stop the external driver gRPC server now that the instance is shutting down.
 	server.Stop(a.instDir, false)
 	return stopErr
+}
+
+// VZ runs inside the hostagent. Returning on a shutdown timeout would tear
+// down the owner while the guest may still be writing to disk. Wait for the
+// driver to report a stop or for the operator to request graceful shutdown again.
+func (a *HostAgent) stopDriver(ctx context.Context, driverEvents <-chan error) error {
+	for {
+		err := a.driver.Stop(ctx)
+		if err == nil || a.driver.Info(ctx).Name != string(limatype.VZ) {
+			return err
+		}
+		logrus.WithError(err).Warn("VZ stop unconfirmed; keeping hostagent alive. Retry stop to request guest shutdown again")
+		select {
+		case <-driverEvents:
+		case <-a.signalCh:
+		}
+	}
 }
 
 func (a *HostAgent) Screenshot(ctx context.Context, format string) ([]byte, error) {

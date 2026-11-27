@@ -1,0 +1,523 @@
+diff --git a/pkg/driver/vz/vm_darwin.go b/pkg/driver/vz/vm_darwin.go
+index 6313cb97..dffc281d 100644
+--- a/pkg/driver/vz/vm_darwin.go
++++ b/pkg/driver/vz/vm_darwin.go
+@@ -16,7 +16,6 @@ import (
+ 	"runtime"
+ 	"slices"
+ 	"strconv"
+-	"sync"
+ 	"syscall"
+ 
+ 	"github.com/Code-Hex/vz/v3"
+@@ -48,8 +47,16 @@ const diskImageCachingMode = vz.DiskImageCachingModeCached
+ 
+ type virtualMachineWrapper struct {
+ 	*vz.VirtualMachine
+-	mu      sync.Mutex
+-	stopped bool
++	stopped chan struct{}
++}
++
++func (vm *virtualMachineWrapper) hasStopped() bool {
++	select {
++	case <-vm.stopped:
++		return true
++	default:
++		return false
++	}
+ }
+ 
+ // Hold all *os.File created via socketpair() so that they won't get garbage collected. f.FD() gets invalid if f gets garbage collected.
+@@ -71,9 +78,17 @@ func startVM(ctx context.Context, inst *limatype.Instance, sshLocalPort int, onV
+ 		return nil, nil, nil, err
+ 	}
+ 
+-	wrapper := &virtualMachineWrapper{VirtualMachine: machine, stopped: false}
++	wrapper := &virtualMachineWrapper{VirtualMachine: machine, stopped: make(chan struct{})}
+ 	notifySSHLocalPortAccessible := make(chan any)
+-	sendErrCh := make(chan error)
++	sendErrCh := make(chan error, 1)
++	// The hostagent may already be inside Stop and no longer receiving
++	// driver errors. Keep processing VZ state changes in that case.
++	notifyDriver := func(err error) {
++		select {
++		case sendErrCh <- err:
++		default:
++		}
++	}
+ 
+ 	go func() {
+ 		// Handle errors via errCh and handle stop vm during context close
+@@ -82,25 +97,31 @@ func startVM(ctx context.Context, inst *limatype.Instance, sshLocalPort int, onV
+ 				vmNetworkFiles[i].Close()
+ 			}
+ 		}()
++		ctxDone := ctx.Done()
+ 		for {
+ 			select {
+-			case <-ctx.Done():
++			case <-ctxDone:
++				ctxDone = nil
+ 				logrus.Info("Context closed, stopping vm")
+-				if machine.CanStop() {
+-					_, err := machine.RequestStop()
+-					logrus.Errorf("Error while stopping the VM %#q", err)
++				if machine.CanRequestStop() {
++					if _, err := machine.RequestStop(); err != nil {
++						logrus.WithError(err).Warn("Failed to request guest shutdown")
++					}
+ 				}
+ 			case newState := <-machine.StateChangedNotify():
+ 				switch newState {
+ 				case vz.VirtualMachineStateRunning:
+ 					pidFile := filepath.Join(inst.Dir, filenames.PIDFile(*inst.Config.VMType))
+ 					if _, err := os.Stat(pidFile); !errors.Is(err, os.ErrNotExist) {
+-						logrus.Errorf("pidfile %#q already exists", pidFile)
+-						sendErrCh <- err
++						if err == nil {
++							err = fmt.Errorf("pidfile %#q already exists", pidFile)
++						}
++						logrus.Error(err)
++						notifyDriver(err)
+ 					}
+ 					if err := store.WritePIDFile(pidFile, os.Getpid()); err != nil {
+ 						logrus.Errorf("error writing to pid fil %#q", pidFile)
+-						sendErrCh <- err
++						notifyDriver(err)
+ 					}
+ 					logrus.Info("[VZ] - vm state change: running")
+ 
+@@ -153,19 +174,18 @@ func startVM(ctx context.Context, inst *limatype.Instance, sshLocalPort int, onV
+ 						}
+ 						err := usernetClient.ConfigureDriver(ctx, inst, usernetSSHLocalPort)
+ 						if err != nil {
+-							sendErrCh <- err
++							notifyDriver(err)
+ 						}
+ 					}()
+ 				case vz.VirtualMachineStateStopped:
+ 					logrus.Info("[VZ] - vm state change: stopped")
+-					wrapper.mu.Lock()
+-					wrapper.stopped = true
+-					wrapper.mu.Unlock()
++					close(wrapper.stopped)
+ 					_ = usernetClient.UnExposeSSH(inst.SSHLocalPort)
+ 					if stopUsernet != nil {
+ 						stopUsernet()
+ 					}
+-					sendErrCh <- errors.New("vz driver state stopped")
++					notifyDriver(errors.New("vz driver state stopped"))
++					return
+ 				default:
+ 					logrus.Debugf("[VZ] - vm state change: %#q", newState)
+ 				}
+diff --git a/pkg/driver/vz/vz_driver_darwin.go b/pkg/driver/vz/vz_driver_darwin.go
+index c5ea0cb8..c658185f 100644
+--- a/pkg/driver/vz/vz_driver_darwin.go
++++ b/pkg/driver/vz/vz_driver_darwin.go
+@@ -572,6 +572,8 @@ func (l *LimaVzDriver) requestStopViaSSH(ctx context.Context) error {
+ 	if err != nil {
+ 		return err
+ 	}
++	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
++	defer cancel()
+ 	cmd := exec.CommandContext(ctx, sshExe.Exe,
+ 		append(sshExe.Args, "-F", l.Instance.SSHConfigFile, l.Instance.Hostname, "--",
+ 			"sudo", "/sbin/shutdown", "-h", "now")...)
+@@ -589,6 +591,10 @@ const gracefulStopTimeout = 30 * time.Second
+ func (l *LimaVzDriver) Stop(ctx context.Context) error {
+ 	logrus.Info("Shutting down VZ")
+ 
++	if l.machine.hasStopped() {
++		l.removePIDFile()
++		return nil
++	}
+ 	requested := false
+ 	if l.machine.CanRequestStop() {
+ 		// The returned boolean tells whether the request was made, not whether the guest
+@@ -614,28 +620,23 @@ func (l *LimaVzDriver) Stop(ctx context.Context) error {
+ 	// a chance to stop cleanly, and may corrupt the disk.
+ 	if err := l.waitForStopped(gracefulStopTimeout); err != nil {
+ 		// Retain the owner record while the VM may still be running.
+-		return err
++		return fmt.Errorf("%w (last VZ state %s)", err, l.machine.State())
+ 	}
+ 	l.removePIDFile()
+ 	return nil
+ }
+ 
+ func (l *LimaVzDriver) waitForStopped(timeout time.Duration) error {
+-	timeoutCh := time.After(timeout)
+-	ticker := time.NewTicker(500 * time.Millisecond)
+-	defer ticker.Stop()
+-	for {
+-		select {
+-		case <-timeoutCh:
+-			return errors.New("vz timeout while waiting for stop status")
+-		case <-ticker.C:
+-			l.machine.mu.Lock()
+-			stopped := l.machine.stopped
+-			l.machine.mu.Unlock()
+-			if stopped {
+-				return nil
+-			}
++	timer := time.NewTimer(timeout)
++	defer timer.Stop()
++	select {
++	case <-l.machine.stopped:
++		return nil
++	case <-timer.C:
++		if l.machine.hasStopped() {
++			return nil
+ 		}
++		return errors.New("vz timeout while waiting for stop status")
+ 	}
+ }
+ 
+diff --git a/pkg/driver/vz/vz_driver_darwin_test.go b/pkg/driver/vz/vz_driver_darwin_test.go
+index cf0bb688..eed37a09 100644
+--- a/pkg/driver/vz/vz_driver_darwin_test.go
++++ b/pkg/driver/vz/vz_driver_darwin_test.go
+@@ -11,7 +11,6 @@ import (
+ 	"path/filepath"
+ 	"runtime"
+ 	"testing"
+-	"time"
+ 
+ 	"gotest.tools/v3/assert"
+ 
+@@ -38,23 +37,6 @@ func TestOffscreenGuestDisplay(t *testing.T) {
+ 	assert.ErrorContains(t, driver.RunGUI(t.Context()), "RunGUI is not supported")
+ }
+ 
+-func TestWaitForStopped(t *testing.T) {
+-	t.Run("returns nil after the VM has stopped", func(t *testing.T) {
+-		l := &LimaVzDriver{machine: &virtualMachineWrapper{}}
+-		go func() {
+-			l.machine.mu.Lock()
+-			l.machine.stopped = true
+-			l.machine.mu.Unlock()
+-		}()
+-		assert.NilError(t, l.waitForStopped(10*time.Second))
+-	})
+-
+-	t.Run("returns an error when the VM is still running", func(t *testing.T) {
+-		l := &LimaVzDriver{machine: &virtualMachineWrapper{}}
+-		assert.ErrorContains(t, l.waitForStopped(600*time.Millisecond), "timeout")
+-	})
+-}
+-
+ func TestInterruptedMacOSRestorePreservesMediaAndPublishedDisk(t *testing.T) {
+ 	dir := t.TempDir()
+ 	disk := filepath.Join(dir, filenames.Disk)
+diff --git a/pkg/hostagent/hostagent.go b/pkg/hostagent/hostagent.go
+index 407db8d7..866c6a19 100644
+--- a/pkg/hostagent/hostagent.go
++++ b/pkg/hostagent/hostagent.go
+@@ -559,12 +559,29 @@ func (a *HostAgent) startRoutinesAndWait(ctx context.Context, errCh <-chan error
+ 		logrus.WithError(closeErr).Warn("an error during shutting down the host agent")
+ 	}
+ 	cancelHA()
+-	stopErr := a.driver.Stop(ctx)
++	stopErr := a.stopDriver(ctx, errCh)
+ 	// Stop the external driver gRPC server now that the instance is shutting down.
+ 	server.Stop(a.instDir, false)
+ 	return stopErr
+ }
+ 
++// VZ runs inside the hostagent. Returning on a shutdown timeout would tear
++// down the owner while the guest may still be writing to disk. Wait for the
++// driver to report a stop or for the operator to request graceful shutdown again.
++func (a *HostAgent) stopDriver(ctx context.Context, driverEvents <-chan error) error {
++	for {
++		err := a.driver.Stop(ctx)
++		if err == nil || a.driver.Info(ctx).Name != string(limatype.VZ) {
++			return err
++		}
++		logrus.WithError(err).Warn("VZ stop unconfirmed; keeping hostagent alive. Retry stop to request guest shutdown again")
++		select {
++		case <-driverEvents:
++		case <-a.signalCh:
++		}
++	}
++}
++
+ func (a *HostAgent) Screenshot(ctx context.Context, format string) ([]byte, error) {
+ 	// ConfiguredDriver wraps the concrete driver; unwrap to reach optional interfaces.
+ 	inner := a.driver
+diff --git a/pkg/instance/stop.go b/pkg/instance/stop.go
+index f232b18c..ced30418 100644
+--- a/pkg/instance/stop.go
++++ b/pkg/instance/stop.go
+@@ -42,67 +42,47 @@ func StopGracefully(ctx context.Context, inst *limatype.Instance, isRestart bool
+ 		}
+ 	}
+ 
+-	logrus.Info("Waiting for the host agent and the driver processes to shut down")
+-	err := waitForHostAgentTermination(ctx, inst, begin)
+-	if err != nil {
+-		return err
+-	}
+-
+-	logrus.Info("Waiting for the instance to shut down")
+-	return waitForInstanceShutdown(ctx, inst)
+-}
+-
+-func waitForHostAgentTermination(ctx context.Context, inst *limatype.Instance, begin time.Time) error {
+ 	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute+10*time.Second)
+-	defer cancel()
+-
+-	var receivedExitingEvent bool
+-	onEvent := func(ev hostagentevents.Event) bool {
+-		if len(ev.Status.Errors) > 0 {
+-			logrus.Errorf("%+v", ev.Status.Errors)
+-		}
+-		if ev.Status.Exiting {
+-			receivedExitingEvent = true
+-			return true
++	// The hostagent can lose its event log during shutdown. Keep forwarding
++	// diagnostics, but only the instance inspection can confirm a clean stop.
++	watchDone := make(chan struct{})
++	go func() {
++		defer close(watchDone)
++		err := hostagentevents.Watch(ctx, filepath.Join(inst.Dir, filenames.HostAgentStdoutLog),
++			filepath.Join(inst.Dir, filenames.HostAgentStderrLog), begin, true, func(ev hostagentevents.Event) bool {
++				if len(ev.Status.Errors) > 0 {
++					logrus.Errorf("%+v", ev.Status.Errors)
++				}
++				return ev.Status.Exiting
++			})
++		if err != nil {
++			logrus.WithError(err).Debug("Stopped following hostagent logs")
+ 		}
+-		return false
+-	}
+-
+-	haStdoutPath := filepath.Join(inst.Dir, filenames.HostAgentStdoutLog)
+-	haStderrPath := filepath.Join(inst.Dir, filenames.HostAgentStderrLog)
+-
+-	if err := hostagentevents.Watch(ctx, haStdoutPath, haStderrPath, begin, true, onEvent); err != nil {
+-		return err
+-	}
+-
+-	if !receivedExitingEvent {
+-		return errors.New("did not receive an event with the `exiting` status")
+-	}
+-
+-	return nil
++	}()
++	defer func() {
++		cancel()
++		<-watchDone
++	}()
++	return waitForInstanceShutdown(ctx, inst.Name, store.Inspect, 500*time.Millisecond)
+ }
+ 
+-func waitForInstanceShutdown(ctx context.Context, inst *limatype.Instance) error {
+-	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+-	defer cancel()
+-
+-	ticker := time.NewTicker(500 * time.Millisecond)
++func waitForInstanceShutdown(ctx context.Context, name string, inspect func(context.Context, string) (*limatype.Instance, error), interval time.Duration) error {
++	ticker := time.NewTicker(interval)
+ 	defer ticker.Stop()
+-
+ 	for {
++		inst, err := inspect(ctx, name)
++		if err != nil {
++			return fmt.Errorf("failed to confirm shutdown of %q: %w", name, err)
++		}
++		if inst.Status == limatype.StatusStopped && inst.HostAgentPID == 0 && inst.DriverPID == 0 {
++			logrus.Infof("The instance %s has shut down", name)
++			return nil
++		}
+ 		select {
+ 		case <-ticker.C:
+-			updatedInst, err := store.Inspect(ctx, inst.Name)
+-			if err != nil {
+-				return fmt.Errorf("failed to inspect instance status: %w", err)
+-			}
+-
+-			if updatedInst.Status == limatype.StatusStopped {
+-				logrus.Infof("The instance %s has shut down", updatedInst.Name)
+-				return nil
+-			}
+ 		case <-ctx.Done():
+-			return errors.New("timed out waiting for instance to shut down after 3 minutes")
++			return fmt.Errorf("shutdown of %q unconfirmed (status=%s, hostagent PID=%d, driver PID=%d): %w",
++				name, inst.Status, inst.HostAgentPID, inst.DriverPID, errors.Join(ctx.Err(), errors.Join(inst.Errors...)))
+ 		}
+ 	}
+ }
+diff --git a/pkg/driver/vz/stop_darwin_test.go b/pkg/driver/vz/stop_darwin_test.go
+new file mode 100644
+index 00000000..ceecc83c
+--- /dev/null
++++ b/pkg/driver/vz/stop_darwin_test.go
+@@ -0,0 +1,46 @@
++//go:build darwin && !no_vz
++
++// SPDX-FileCopyrightText: Copyright The Lima Authors
++// SPDX-License-Identifier: Apache-2.0
++
++package vz
++
++import (
++	"errors"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/lima-vm/lima/v2/pkg/limatype"
++	"github.com/lima-vm/lima/v2/pkg/limatype/filenames"
++)
++
++func TestWaitForStopped(t *testing.T) {
++	l := &LimaVzDriver{
++		machine:  &virtualMachineWrapper{stopped: make(chan struct{})},
++		Instance: &limatype.Instance{Dir: t.TempDir(), Config: &limatype.LimaYAML{VMType: new(limatype.VZ)}},
++	}
++	pid := filepath.Join(l.Instance.Dir, filenames.PIDFile(limatype.VZ))
++	if err := os.WriteFile(pid, []byte("42"), 0600); err != nil {
++		t.Fatal(err)
++	}
++	if err := l.waitForStopped(time.Millisecond); err == nil || !strings.Contains(err.Error(), "timeout") {
++		t.Fatalf("unconfirmed stop: %v", err)
++	}
++	if _, err := os.Stat(pid); err != nil {
++		t.Fatal(err)
++	}
++	close(l.machine.stopped)
++	if err := l.waitForStopped(0); err != nil {
++		t.Fatalf("stopped at deadline: %v", err)
++	}
++	// A retry after the stopped event needs neither SSH nor a live VZ machine.
++	if err := l.Stop(t.Context()); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := os.Stat(pid); !errors.Is(err, os.ErrNotExist) {
++		t.Fatalf("owner record after confirmed stop: %v", err)
++	}
++}
+diff --git a/pkg/hostagent/stop_test.go b/pkg/hostagent/stop_test.go
+new file mode 100644
+index 00000000..e9c7422e
+--- /dev/null
++++ b/pkg/hostagent/stop_test.go
+@@ -0,0 +1,62 @@
++// SPDX-FileCopyrightText: Copyright The Lima Authors
++// SPDX-License-Identifier: Apache-2.0
++
++package hostagent
++
++import (
++	"context"
++	"errors"
++	"os"
++	"testing"
++	"time"
++
++	"github.com/lima-vm/lima/v2/pkg/driver"
++)
++
++type retryStopDriver struct {
++	driver.Driver
++	first chan struct{}
++	calls int
++}
++
++func (*retryStopDriver) Info(context.Context) driver.Info { return driver.Info{Name: "vz"} }
++
++func (d *retryStopDriver) Stop(context.Context) error {
++	d.calls++
++	if d.calls == 1 {
++		close(d.first)
++		return errors.New("guest has not stopped")
++	}
++	return nil
++}
++
++func TestVZTimeoutKeepsHostagentUntilStopConfirmed(t *testing.T) {
++	for _, notify := range []string{"retry", "driver stopped"} {
++		t.Run(notify, func(t *testing.T) {
++			d := &retryStopDriver{first: make(chan struct{})}
++			a := &HostAgent{driver: d, signalCh: make(chan os.Signal, 1)}
++			driverEvent := make(chan error, 1)
++			done := make(chan error, 1)
++			go func() { done <- a.stopDriver(t.Context(), driverEvent) }()
++			<-d.first
++			select {
++			case err := <-done:
++				t.Fatalf("owner returned before confirmation: %v", err)
++			default:
++			}
++			if notify == "retry" {
++				a.signalCh <- os.Interrupt
++			} else {
++				driverEvent <- nil
++			}
++			select {
++			case err := <-done:
++				if err != nil || d.calls != 2 {
++					t.Fatalf("stop confirmation: calls=%d err=%v", d.calls, err)
++				}
++			case <-time.After(time.Second):
++				t.Fatal("owner did not handle the shutdown notification")
++			}
++		})
++	}
++}
+diff --git a/pkg/instance/stop_test.go b/pkg/instance/stop_test.go
+new file mode 100644
+index 00000000..8d469f4d
+--- /dev/null
++++ b/pkg/instance/stop_test.go
+@@ -0,0 +1,45 @@
++// SPDX-FileCopyrightText: Copyright The Lima Authors
++// SPDX-License-Identifier: Apache-2.0
++
++package instance
++
++import (
++	"context"
++	"errors"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/lima-vm/lima/v2/pkg/limatype"
++)
++
++func TestShutdownRequiresObservedStoppedState(t *testing.T) {
++	states := []limatype.Instance{
++		{Status: limatype.StatusBroken}, // hostagent socket closed while the driver exits
++		{Status: limatype.StatusStopped, DriverPID: 12},
++		{Status: limatype.StatusStopped, HostAgentPID: 14},
++		{Status: limatype.StatusStopped},
++	}
++	var inspections int
++	inspect := func(context.Context, string) (*limatype.Instance, error) {
++		if inspections == len(states) {
++			t.Fatal("stop confirmation kept polling after both owners exited")
++		}
++		inst := &states[inspections]
++		inspections++
++		return inst, nil
++	}
++	if err := waitForInstanceShutdown(t.Context(), "guest", inspect, time.Millisecond); err != nil || inspections != len(states) {
++		t.Fatalf("missing exiting event: inspections=%d err=%v", inspections, err)
++	}
++	socketErr := errors.New("hostagent socket unavailable")
++	inspect = func(context.Context, string) (*limatype.Instance, error) {
++		return &limatype.Instance{Status: limatype.StatusBroken, DriverPID: 15, Errors: []error{socketErr}}, nil
++	}
++	ctx, cancel := context.WithCancel(t.Context())
++	cancel()
++	err := waitForInstanceShutdown(ctx, "guest", inspect, time.Hour)
++	if !errors.Is(err, context.Canceled) || !errors.Is(err, socketErr) || !strings.Contains(err.Error(), "driver PID=15") {
++		t.Fatalf("unconfirmed stop lost state: %v", err)
++	}
++}

@@ -10,6 +10,7 @@ import (
 
 	"github.com/docker/go-units"
 
+	"github.com/sylvinus/agent-vm/internal/diagnostics"
 	"github.com/sylvinus/agent-vm/internal/paths"
 	"github.com/sylvinus/agent-vm/internal/vm"
 	"github.com/sylvinus/agent-vm/internal/vmname"
@@ -86,6 +87,7 @@ func (e *app) startVM(ctx context.Context, b vm.Backend, name string, log io.Wri
 func (e *app) stopVM(ctx context.Context, name string) bool {
 	b, err := e.backend()
 	if err != nil {
+		fmt.Fprintf(e.io.Stderr, "Error: %s\n", diagnostics.Redact(err.Error()))
 		return false
 	}
 	stopErr := b.Stop(ctx, name)
@@ -93,8 +95,10 @@ func (e *app) stopVM(ctx context.Context, name string) bool {
 	if err == nil && inst.Status == vm.Stopped {
 		return true
 	}
-	if stopErr != nil {
-		fmt.Fprintf(e.io.Stderr, "Error: %v\n", stopErr)
+	if cause := errors.Join(stopErr, err); cause != nil {
+		fmt.Fprintf(e.io.Stderr, "Error: %s\n", diagnostics.Redact(cause.Error()))
+	} else {
+		fmt.Fprintf(e.io.Stderr, "Lima reports VM '%s' is %s.\n", name, inst.Status)
 	}
 	return false
 }
@@ -125,11 +129,15 @@ func (e *app) removeVM(ctx context.Context, name string) bool {
 // would otherwise go on with the old VM and its shares.
 func (e *app) deleteVM(ctx context.Context, name string) bool {
 	b, err := e.backend()
+	var deleteErr error
 	if err == nil {
-		_ = b.Delete(ctx, name)
+		deleteErr = b.Delete(ctx, name)
 		_, err = b.Get(ctx, name)
 	}
 	if !errors.Is(err, vm.ErrNotFound) {
+		if cause := errors.Join(deleteErr, err); cause != nil {
+			fmt.Fprintf(e.io.Stderr, "Error: %s\n", diagnostics.Redact(cause.Error()))
+		}
 		fmt.Fprintf(e.io.Stderr, "Error: could not delete VM '%s'. See '%s list', then retry.\n", name, Command)
 		return false
 	}

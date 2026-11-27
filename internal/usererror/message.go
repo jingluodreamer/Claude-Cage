@@ -28,8 +28,13 @@ type failure struct {
 func (e *failure) Error() string { return e.message }
 func (e *failure) Unwrap() error { return e.cause }
 
+// WithCause keeps the published message separate from the diagnostic cause.
+func WithCause(message string, cause error) error {
+	return &failure{message: message, cause: cause}
+}
+
 func New(action, reason, next string, cause error) error {
-	return &failure{message: action + "失败：" + strings.TrimRight(reason, "。；;") + "。" + next, cause: cause}
+	return WithCause(action+"失败："+strings.TrimRight(reason, "。；;")+"。"+next, cause)
 }
 
 func Wrap(action string, cause error, next string) error {

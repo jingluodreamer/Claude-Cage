@@ -22,8 +22,10 @@ import (
 	"github.com/coreos/go-semver/semver"
 	"github.com/mattn/go-isatty"
 	"github.com/sirupsen/logrus"
+	"github.com/sylvinus/agent-vm/internal/diagnostics"
 	"github.com/sylvinus/agent-vm/internal/durable"
 	"github.com/sylvinus/agent-vm/internal/guestprofile"
+	"github.com/sylvinus/agent-vm/internal/usererror"
 
 	"github.com/lima-vm/lima/v2/pkg/driver/external/server"
 	"github.com/lima-vm/lima/v2/pkg/driverutil"
@@ -35,6 +37,7 @@ import (
 	"github.com/lima-vm/lima/v2/pkg/limatype/filenames"
 	"github.com/lima-vm/lima/v2/pkg/limayaml"
 	"github.com/lima-vm/lima/v2/pkg/networks/reconcile"
+	"github.com/lima-vm/lima/v2/pkg/osutil"
 	"github.com/lima-vm/lima/v2/pkg/sshutil"
 	"github.com/lima-vm/lima/v2/pkg/store"
 	"github.com/lima-vm/lima/v2/pkg/yqutil"
@@ -243,10 +246,10 @@ func fromLima(inst *limatype.Instance) *Instance {
 		VMType:       inst.VMType,
 		Arch:         inst.Arch,
 	}
-	switch inst.Status {
-	case limatype.StatusRunning:
+	switch {
+	case inst.Status == limatype.StatusRunning:
 		out.Status = Running
-	case limatype.StatusStopped:
+	case limaStopped(inst):
 		out.Status = Stopped
 	default:
 		out.Status = Broken
@@ -812,25 +815,44 @@ func (l *Lima) Start(ctx context.Context, name string, log io.Writer) error {
 	})
 }
 
-func (l *Lima) Stop(ctx context.Context, name string) error {
-	inst, err := l.inspect(ctx, name)
-	if err != nil {
-		return err
+func limaStopped(inst *limatype.Instance) bool {
+	return inst.Status == limatype.StatusStopped && inst.HostAgentPID == 0 && inst.DriverPID == 0
+}
+
+func unconfirmedStop(inst *limatype.Instance) error {
+	status := inst.Status
+	if status == limatype.StatusUnknown {
+		status = "Unknown"
 	}
+	message := fmt.Sprintf("无法确认环境已停止（status=%s, hostagent PID=%d, driver PID=%d）。请稍后重试停止，持续失败时查看 hostagent 日志。", status, inst.HostAgentPID, inst.DriverPID)
+	if cause := errors.Join(inst.Errors...); cause != nil {
+		return usererror.WithCause(message+" "+diagnostics.Redact(cause.Error()), cause)
+	}
+	return errors.New(message)
+}
+
+func requestLimaStop(ctx context.Context, inst *limatype.Instance) error {
 	switch {
 	case inst.Status == limatype.StatusRunning:
-		return withLog(io.Discard, func() error {
-			return errors.Join(stopInstance(ctx, inst), reconcile.Reconcile(ctx, ""))
-		})
-	case fromLima(inst).Orphaned:
-		return withLog(io.Discard, func() error {
-			if err := stopOrphanedInstance(ctx, inst); err != nil {
-				return err
-			}
-			return reconcile.Reconcile(ctx, "")
-		})
+		return stopInstance(ctx, inst)
+	case inst.Status == limatype.StatusBroken && fromLima(inst).Orphaned:
+		return stopOrphanedInstance(ctx, inst)
+	default:
+		return unconfirmedStop(inst)
 	}
-	return nil
+}
+
+func (l *Lima) Stop(ctx context.Context, name string) error {
+	inst, err := l.inspect(ctx, name)
+	if err != nil || limaStopped(inst) {
+		return err
+	}
+	return withLog(io.Discard, func() error {
+		if err := requestLimaStop(ctx, inst); err != nil {
+			return err
+		}
+		return reconcile.Reconcile(ctx, "")
+	})
 }
 
 func (l *Lima) Delete(ctx context.Context, name string) error {
@@ -839,20 +861,50 @@ func (l *Lima) Delete(ctx context.Context, name string) error {
 		return err
 	}
 	return withLog(io.Discard, func() error {
-		if inst.Status == limatype.StatusRunning {
-			if err := stopInstance(ctx, inst); err != nil {
+		if inst.Protected {
+			return errors.New("instance is protected to prohibit accidental removal")
+		}
+		if !limaStopped(inst) {
+			if err := requestLimaStop(ctx, inst); err != nil {
 				return err
 			}
-		} else if fromLima(inst).Orphaned {
-			if err := stopOrphanedInstance(ctx, inst); err != nil {
+			// Delete also cleans up host processes. Never pass it pre-stop PIDs.
+			inst, err = l.inspect(ctx, name)
+			if err != nil {
 				return err
 			}
+			if !limaStopped(inst) {
+				return unconfirmedStop(inst)
+			}
+		}
+		if err := checkExternalDriverPIDs(inst.Dir); err != nil {
+			return err
 		}
 		// Clear read-only attributes (e.g. Windows 0o444 cloud-config.yaml/lima-version)
 		// before Lima's instance.Delete calls os.RemoveAll.
 		_ = host.MakeTreeWritable(inst.Dir)
-		return errors.Join(instance.Delete(ctx, inst, true), reconcile.Reconcile(ctx, ""))
+		return errors.Join(instance.Delete(ctx, inst, false), reconcile.Reconcile(ctx, ""))
 	})
+}
+
+func checkExternalDriverPIDs(dir string) error {
+	// Lima's deletion cleanup signals any live external driver PID solely
+	// by its number. Such a process can belong to another instance.
+	files, err := filepath.Glob(filepath.Join(dir, "*.drv.pid"))
+	if err != nil {
+		return err
+	}
+	for _, file := range files {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			return err
+		}
+		pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+		if err == nil && pid > 0 && osutil.ProcessAlive(pid) {
+			return fmt.Errorf("无法确认外部驱动进程归属（PID=%d），环境已保留。请待驱动退出后重试删除。", pid)
+		}
+	}
+	return nil
 }
 
 func isTerminal(v any) bool {

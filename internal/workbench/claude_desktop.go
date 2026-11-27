@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -159,17 +160,19 @@ func (s *Server) runDesktopScript(script string, timeout time.Duration) error {
 	if renderErr != nil {
 		return renderErr
 	}
-	cmd := s.sshCommand(ctx, "-T", s.sshTarget(), "--", command)
+	cmd := s.sshDiagnosticCommand(ctx, "-T", s.sshTarget(), "--", command)
 	cmd.Stdin = strings.NewReader(script)
-	cmd.Stdout, cmd.Stderr = s.jobs.execution(), s.jobs.execution()
+	var stderr fileControlStderr
+	job := s.jobs.execution()
+	cmd.Stdout, cmd.Stderr = job, io.MultiWriter(job, &stderr)
 	if err := cmd.Run(); err != nil {
+		cause := s.guestCommandCause(ctx, "desktop-support", err, string(stderr.data))
 		if ctx.Err() != nil {
 			cleanup, finish := context.WithTimeout(context.Background(), 5*time.Second)
 			defer finish()
 			_, _ = s.guest(cleanup, "sudo systemctl stop cage-desktop-operation.service")
-			return ctx.Err()
 		}
-		return executionFailure("准备或关闭 Claude Desktop", err, s.jobs.snapshot().Log)
+		return executionFailure("准备或关闭 Claude Desktop", cause, s.jobs.snapshot().Log)
 	}
 	return nil
 }

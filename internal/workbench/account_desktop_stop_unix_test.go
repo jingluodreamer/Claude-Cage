@@ -68,6 +68,41 @@ func TestAccountDesktopScriptsParse(t *testing.T) {
 	}
 }
 
+func TestAccountDesktopFailedStartReportsUnitStateBeforeCleanup(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash unavailable")
+	}
+	_, waitForUnit, ok := strings.Cut(linuxAccountDesktop, "\nok=\n")
+	if !ok {
+		t.Fatal("missing launcher wait")
+	}
+	// The unit never opens its unlock FIFO. Its state is available until stop.
+	prelude := `set -eu
+unit=desktop-fixture
+runtime=$PWD
+program=$PWD/session
+ok=
+sleep() { :; }
+systemctl() {
+  [[ "$*" == "show --property=LoadState,ActiveState,SubState,Result,ExecMainStatus $unit.service" && ! -e stopped ]] || return 1
+  printf 'ActiveState=failed\nResult=exit-code\nExecMainStatus=17\n'
+}
+sudo() { [[ "$*" == "systemctl stop $unit.service" ]] && touch stopped; }
+`
+	cmd := exec.Command(bash, "-s")
+	cmd.Dir = t.TempDir()
+	cmd.Stdin = strings.NewReader(prelude + waitForUnit)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err == nil || stdout.Len() != 0 || !strings.Contains(stderr.String(), "ExecMainStatus=17") {
+		t.Fatalf("exit=%v stdout=%q stderr=%q", err, stdout.String(), stderr.String())
+	}
+	if _, err := os.Stat(filepath.Join(cmd.Dir, "stopped")); err != nil {
+		t.Fatal("launcher skipped cleanup", err)
+	}
+}
+
 func TestAccountDesktopSessionStopMarkerDistinguishesCleanStopFromCrash(t *testing.T) {
 	bash, err := exec.LookPath("bash")
 	if err != nil {

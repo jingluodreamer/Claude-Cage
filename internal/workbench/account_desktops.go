@@ -13,6 +13,7 @@ import (
 	"al.essio.dev/pkg/shellescape"
 	"github.com/sylvinus/agent-vm/internal/cage"
 	"github.com/sylvinus/agent-vm/internal/containerenv"
+	"github.com/sylvinus/agent-vm/internal/usererror"
 )
 
 //go:embed linux-account-desktop.sh
@@ -229,18 +230,20 @@ func (s *Server) changeAccountDesktop(parent context.Context, instance string, a
 		}
 	}
 	command := fmt.Sprintf("exec env %s/bin/bash -c %s -- %s %s %s", envPrefix, shellescape.Quote(linuxAccountDesktop), instance, code, scope)
-	cmd := s.sshCommand(ctx, "-T", s.sshTarget(), "--", command)
+	cmd := s.sshDiagnosticCommand(ctx, "-T", s.sshTarget(), "--", command)
 	cmd.Stdin = bytes.NewReader(key)
-	output, err := cmd.CombinedOutput()
-	if err != nil {
+	var stderr fileControlStderr
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		cause := s.guestCommandCause(ctx, "desktop-instance-"+action, err, string(stderr.data))
 		if action == "delete" {
-			return errors.New("无法清理客机内的 Desktop 实例数据，暂未删除记录，请重试")
+			return usererror.WithCause("无法清理客机内的 Desktop 实例数据，暂未删除记录，请重试", cause)
 		}
 		msg := "Desktop 操作失败，请确认已安装 Claude Desktop 并检查客机服务"
-		if bytes.Contains(output, []byte("专属网络尚未就绪")) {
+		if bytes.Contains(stderr.data, []byte("专属网络尚未就绪")) {
 			msg = "此账号的专属网络尚未就绪"
 		}
-		return errors.New(msg)
+		return usererror.WithCause(msg, cause)
 	}
 	if action == "start" {
 		s.watchDesktopLogins()

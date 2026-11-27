@@ -3,6 +3,7 @@ package workbench
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"github.com/sylvinus/agent-vm/internal/cage"
 	"io"
 	"net/http"
@@ -188,5 +189,32 @@ func TestBrowserHomeSavesWithoutRestartAndRoutesNewPages(t *testing.T) {
 	var saved Preferences
 	if err != nil || json.Unmarshal(b, &saved) != nil || saved.BrowserHomeURL != p.BrowserHomeURL {
 		t.Fatal("home was not persisted")
+	}
+}
+
+func TestPrepareEnvironmentIdentifiesUnavailableTransferLink(t *testing.T) {
+	s := testServer(t)
+	s.profile = filepath.Join(t.TempDir(), "profile")
+	if err := os.Mkdir(s.profile, 0700); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(t.TempDir(), "transfers")
+	link := cage.DefaultEnvironmentDir(s.profile)
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("cannot create test symlink: %v", err)
+	}
+	var pathErr *os.PathError
+	err := s.prepareEnvironment()
+	if !errors.As(err, &pathErr) || !strings.Contains(err.Error(), "环境传输目录的链接") {
+		t.Fatalf("expected transfer link and filesystem cause, got %v", err)
+	}
+	if actual, err := os.Readlink(link); err != nil || actual != target {
+		t.Fatalf("changed an unavailable transfer link: %q, %v", actual, err)
+	}
+	if err := os.Mkdir(target, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.prepareEnvironment(); err != nil {
+		t.Fatalf("could not retry after transfer directory returned: %v", err)
 	}
 }

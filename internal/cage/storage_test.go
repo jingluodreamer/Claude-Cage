@@ -3,6 +3,7 @@ package cage
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -306,4 +307,41 @@ func TestResetBrokenStorageForRebuildDetachesLinkAndPreservesExistingData(t *tes
 			t.Fatalf("expected %s to be archived in %s: %v", name, archives[0], err)
 		}
 	}
+}
+
+func TestStorageReconnectRequiresOriginalMarker(t *testing.T) {
+	profile, root := newStorageFixture(t)
+	volume := filepath.Join(root, "volume")
+	if err := os.Mkdir(volume, 0700); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(volume, "environment")
+	if _, err := MoveStorage(t.Context(), profile, target, storageExpectation(t, profile), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(volume, volume+"-offline"); err != nil {
+		t.Fatal(err)
+	}
+	lease, loc, err := AcquireStorageUse(profile)
+	if lease != nil || loc.Missing || err == nil || errors.Is(err, ErrStorageMissing) || !strings.Contains(err.Error(), "无法访问原磁盘") {
+		t.Fatalf("offline volume: lease=%v location=%+v error=%v", lease, loc, err)
+	}
+	if err := os.Rename(volume+"-offline", volume); err != nil {
+		t.Fatal(err)
+	}
+	markerPath := filepath.Join(target, storageMarker)
+	marker, err := os.ReadFile(markerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeStorageFixture(t, markerPath, []byte("another-volume"))
+	if lease, _, err := AcquireStorageUse(profile); lease != nil || err == nil || !strings.Contains(err.Error(), "存储标识与已保存配置不符") || strings.Contains(err.Error(), string(marker)) {
+		t.Fatalf("foreign marker: lease=%v error=%v", lease, err)
+	}
+	writeStorageFixture(t, markerPath, marker)
+	lease, loc, err = AcquireStorageUse(profile)
+	if err != nil || lease == nil || loc.Directory != target {
+		t.Fatalf("original volume: lease=%v location=%+v error=%v", lease, loc, err)
+	}
+	lease.Close()
 }

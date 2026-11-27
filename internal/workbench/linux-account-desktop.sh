@@ -53,7 +53,7 @@ if [[ $scope == stop ]]; then
   exit 0
 fi
 if systemctl is-active --quiet "$unit.service"; then exit 0; fi
-test -x /usr/bin/claude-desktop
+test -x /usr/bin/claude-desktop || { echo "Claude Desktop executable unavailable" >&2; exit 1; }
 sudo systemctl reset-failed "$unit.service" 2>/dev/null || :
 # The controller creates node namespaces. Older administrator-managed
 # namespaces keep their Desktop-only binding until the account is changed.
@@ -61,9 +61,9 @@ props=("--property=EnvironmentFile=-/etc/claude-cage/environment")
 if [[ $scope == dedicated || $scope == node-* ]]; then
   namespace=$unit
   if [[ $scope == node-* ]]; then route=${scope#node-}; [[ $route =~ ^[0-9a-f]{24}$ ]]; namespace="net-$route"; fi
-  test -e "/run/netns/$namespace" || { echo '专属网络尚未就绪'; exit 1; }
+  test -e "/run/netns/$namespace" || { echo '专属网络尚未就绪' >&2; exit 1; }
   props+=("--property=NetworkNamespacePath=/run/netns/$namespace")
-  [[ -s /etc/netns/$namespace/resolv.conf ]] || { echo '专属网络尚未就绪'; exit 1; }
+  [[ -s /etc/netns/$namespace/resolv.conf ]] || { echo '专属网络尚未就绪' >&2; exit 1; }
   props+=("--property=BindReadOnlyPaths=/etc/netns/$namespace/resolv.conf:/etc/resolv.conf"
           "--property=InaccessiblePaths=-/run/systemd/resolve/io.systemd.Resolve -/run/dbus/system_bus_socket -/run/nscd/socket")
 elif [[ $scope != shared ]]; then exit 2; fi
@@ -331,7 +331,11 @@ sudo systemd-run --quiet --no-block --collect --unit="$unit" --service-type=noti
   --property=KillMode=control-group --property=PrivateTmp=yes ${props[@]+"${props[@]}"} \
   /usr/bin/dbus-run-session -- /bin/bash "$program" "$base" "$code"
 ok=
-trap 'if [[ -z "$ok" ]]; then sudo systemctl stop "$unit.service" >/dev/null 2>&1 || :; fi; rm -f -- "$program"' EXIT
+trap 'if [[ -z "$ok" ]]; then
+  systemctl show --property=LoadState,ActiveState,SubState,Result,ExecMainStatus "$unit.service" >&2 || :
+  sudo systemctl stop "$unit.service" >/dev/null 2>&1 || :
+fi
+rm -f -- "$program"' EXIT
 for _ in {1..160}; do test -p "$runtime/unlock" && break; sleep .1; done
 test -p "$runtime/unlock"
 # The child shell opens the FIFO so the timeout covers open as well as write.

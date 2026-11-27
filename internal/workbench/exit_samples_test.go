@@ -5,6 +5,8 @@ import (
 	"errors"
 	"strings"
 	"testing"
+
+	"github.com/sylvinus/agent-vm/internal/cage"
 )
 
 func TestIncompleteExitSamplesIdentifyRoutesAndRedactPrivateErrors(t *testing.T) {
@@ -46,5 +48,40 @@ func TestIncompleteExitSamplesIdentifyRoutesAndRedactPrivateErrors(t *testing.T)
 	untrusted := incompleteExitSamples("8.8.8.8", nil, networkObservation{Status: 503, Reason: "untrusted https://secret.example"}, nil, good, nil)
 	if strings.Contains(untrusted, "secret.example") || strings.Contains(untrusted, "untrusted") || !strings.Contains(untrusted, "检测通道返回 HTTP 503") {
 		t.Fatalf("untrusted reason leaked or broke formatting: %s", untrusted)
+	}
+}
+
+func TestMissingFaultEvidence(t *testing.T) {
+	failed := networkObservation{Status: 503}
+	guest := guestObservation{Egress: failed, DNS: failed}
+	browser := browserObservation{Network: failed}
+	before := cage.GateCounters{FaultTCP: 9, FaultDNS: 8}
+	after := cage.GateCounters{FaultTCP: 11, FaultDNS: 9}
+	for _, tc := range []struct {
+		name                 string
+		guest                guestObservation
+		browser              browserObservation
+		guestErr, browserErr error
+		before, after        cage.GateCounters
+		want                 []string
+	}{
+		{"complete", guest, browser, nil, nil, before, after, nil},
+		{"guest transport", guest, browser, errors.New("客机 SSH 失败 token=secret-value /Users/alice/project"), nil, before, after, []string{"终端和 DNS 采样失败", "SSH"}},
+		{"browser transport", guest, browser, nil, context.DeadlineExceeded, before, after, []string{"浏览器采样失败", "超时"}},
+		{"unexpected samples", guestObservation{DNS: networkObservation{Status: 200}}, browserObservation{}, nil, nil, before, after, []string{"终端未返回", "DNS返回 HTTP 200", "浏览器未返回"}},
+		{"missing denials", guest, browser, nil, nil, before, cage.GateCounters{FaultTCP: 10, FaultDNS: 8}, []string{"TCP 故障记录从 9 到 10", "DNS 故障记录从 8 到 8"}},
+		{"counter reset", guest, browser, nil, nil, cage.GateCounters{FaultTCP: ^uint64(0)}, after, []string{"TCP 故障记录"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			msg := missingFaultEvidence(tc.guest, tc.guestErr, tc.browser, tc.browserErr, tc.before, tc.after)
+			if (msg == "") != (len(tc.want) == 0) || strings.Contains(msg, "secret-value") || strings.Contains(msg, "alice") {
+				t.Fatalf("unexpected fault evidence %q", msg)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(msg, want) {
+					t.Errorf("missing %q in %q", want, msg)
+				}
+			}
+		})
 	}
 }
